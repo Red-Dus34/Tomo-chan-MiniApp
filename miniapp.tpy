@@ -1,0 +1,110 @@
+# ==========================================================
+#  /miniapp  --  opens the Tomo-chan Mini App (and owner setup)
+#
+#  Everybody : /miniapp            -> "Open Tomo-chan" button (private chat)
+#  Admins    : /miniapp status
+#              /miniapp url https://your-project.pages.dev
+#              /miniapp secret <long random text>   (also set as MINIAPP_SECRET on Cloudflare)
+#              /miniapp menu     -> puts the app on the bot's menu button
+#  Nothing existing is changed: /start, harem, summon, ... all keep working.
+# ==========================================================
+
+chat_id = message.chat.id
+raw = str(params).strip()
+if raw == "None":
+    raw = ""
+bits = raw.split(" ")
+sub = bits[0].lower()
+rest = raw[len(bits[0]):].strip()
+
+app_url = Bot.getData("miniapp_url")
+secret_ok = bool(Bot.getData("miniapp_secret"))
+
+admin = False
+try:
+    admin = bool(is_bot_admin(u))
+except Exception:
+    admin = False
+
+if admin and sub == "secret":
+    if len(rest) < 16:
+        bot.sendMessage("🔐 Use at least 16 characters, e.g. <code>/miniapp secret " + "a-long-random-text-123456</code>", parse_mode="HTML", chat_id=chat_id)
+        raise ReturnCommand
+    Bot.saveData("miniapp_secret", rest)
+    try:
+        bot.deleteMessage(chat_id, message.message_id)
+    except Exception:
+        pass
+    hook = ""
+    try:
+        hook = libs.Webhook.getUrlFor("/miniapi")
+    except Exception as e:
+        hook = "(could not create: " + str(e) + ")"
+    bot.sendMessage(
+        "✅ Secret saved (your message was deleted).\n\n"
+        "Put these on Cloudflare Pages → Settings → Variables and Secrets:\n"
+        "• <code>MINIAPP_SECRET</code> = the same text you just sent\n"
+        "• <code>TBC_WEBHOOK_URL</code> = <code>" + str(hook) + "</code>",
+        parse_mode="HTML",
+        chat_id=chat_id,
+    )
+    raise ReturnCommand
+
+if admin and sub == "url":
+    if not rest.startswith("https://"):
+        bot.sendMessage("🌐 The address must start with https://", chat_id=chat_id)
+        raise ReturnCommand
+    Bot.saveData("miniapp_url", rest.rstrip("/"))
+    bot.sendMessage("✅ Mini App address saved: " + rest.rstrip("/") + "\nNow try /miniapp", chat_id=chat_id, disable_web_page_preview=True)
+    raise ReturnCommand
+
+if admin and sub == "status":
+    hook = ""
+    try:
+        hook = libs.Webhook.getUrlFor("/miniapi")
+    except Exception:
+        hook = "?"
+    bot.sendMessage(
+        "📱 <b>Mini App status</b>\n\n"
+        "Address: " + str(app_url or "— not set (use /miniapp url https://…)") + "\n"
+        "Secret: " + ("✅ set" if secret_ok else "❌ not set (use /miniapp secret …)") + "\n"
+        "Webhook: <code>" + str(hook) + "</code>",
+        parse_mode="HTML",
+        chat_id=chat_id,
+        disable_web_page_preview=True,
+    )
+    raise ReturnCommand
+
+if admin and sub == "menu":
+    if not app_url:
+        bot.sendMessage("Set the address first: /miniapp url https://…", chat_id=chat_id)
+        raise ReturnCommand
+    try:
+        bot.setChatMenuButton(menu_button={"type": "web_app", "text": "Tomo-chan", "web_app": {"url": str(app_url)}})
+        bot.sendMessage("✅ The menu button next to the message field now opens the Mini App.", chat_id=chat_id)
+    except Exception as e:
+        bot.sendMessage("❌ Could not set the menu button: " + str(e), chat_id=chat_id)
+    raise ReturnCommand
+
+# ---------- everybody: the open button ----------
+if not app_url:
+    msg_txt = "🌸 The Tomo-chan Mini App is not open yet. Please check back soon!"
+    if admin:
+        msg_txt = msg_txt + "\n\nAdmin: finish setup with /miniapp url … and /miniapp secret …"
+    bot.sendMessage(msg_txt, chat_id=chat_id)
+    raise ReturnCommand
+
+if str(message.chat.type) != "private":
+    bot.sendMessage(
+        "📱 Open the Tomo-chan Mini App in a private chat with me: https://t.me/" + BOT_USERNAME.replace("@", ""),
+        chat_id=chat_id,
+    )
+    raise ReturnCommand
+
+kb = {"inline_keyboard": [[{"text": "🌸 Open Tomo-chan", "web_app": {"url": str(app_url)}}]]}
+bot.sendMessage(
+    "🌸 <b>TOMO-CHAN Mini App</b>\n\nYour harem, shop, marketplace, summons and games — all linked to your bot account.",
+    parse_mode="HTML",
+    reply_markup=kb,
+    chat_id=chat_id,
+)

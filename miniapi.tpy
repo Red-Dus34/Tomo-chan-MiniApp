@@ -1,0 +1,925 @@
+# ==========================================================
+#  /miniapi  --  Tomo-chan Mini App API  (called by the Cloudflare backend)
+#
+#  This command is ADDITIVE. It reuses the helpers already living in the
+#  "~" command (load_chars, roll_rarity, give_card, take_card, own_of, rtag,
+#  is_bot_admin, is_art_helper, parse_char_line ...) and the SAME data the
+#  bot already uses:
+#     Bot data : "chars" (card list), "users", "admins", "arthelpers"
+#     User data: "coins", "crystals", "xp", "collection", "pname"
+#  New Mini App data (never touches existing keys):
+#     Bot data : mini_cfg, mini_prices, mini_market, mini_seq, mini_secret check
+#     User data: mini_hist, mini_mines, mini_mines_day, mini_stat
+#
+#  It is a webhook command: the Cloudflare Function POSTs JSON
+#      {"k": <shared secret>, "a": <action>, "uid": <telegram id>, ...}
+#  and the answer goes back with Api.setWebhookResult(...).
+#  The uid is ONLY trusted because the Cloudflare Function has already
+#  verified Telegram's signed initData with the bot token.
+# ==========================================================
+
+MINI_FEE_PCT = 5
+MINI_MARKET_MIN = 10
+MINI_MARKET_MAX = 50000000
+MINI_MARKET_LIMIT = 15
+MINES_SIZE = 25
+MINES_BOMBS = 4
+MINES_REWARD = 50
+MINES_DAILY_REWARDS = 3
+PAGE_MAX = 40
+HIST_MAX = 40
+
+CFG_DEFAULT = {"shop": True, "summon": True, "market": True, "games": True}
+
+
+def mini_reply(d):
+    # Api only exists when the command is run by a webhook call; a person typing
+    # /miniapi in the chat simply gets nothing.
+    try:
+        Api.setWebhookResult(d)
+    except NameError:
+        pass
+
+
+def mini_fail(msg, code="error"):
+    mini_reply({"ok": False, "error": msg, "code": code})
+    raise ReturnCommand
+
+
+# ---------------------------------------------------------------- auth
+SECRET = Bot.getData("miniapp_secret")
+if not SECRET:
+    mini_fail("Mini App backend is not configured yet (run /miniapp secret <text> in the bot).", "not_configured")
+
+BODY = None
+try:
+    BODY = options.json
+except Exception:
+    BODY = None
+if not BODY:
+    mini_fail("Empty request.", "bad_request")
+
+if str(BODY.get("k")) != str(SECRET):
+    mini_fail("Forbidden.", "forbidden")
+
+try:
+    UID = int(BODY.get("uid"))
+except Exception:
+    mini_fail("Missing user.", "bad_request")
+if UID <= 0:
+    mini_fail("Missing user.", "bad_request")
+
+ACT = str(BODY.get("a") or "")
+
+
+# ---------------------------------------------------------------- small helpers
+def ival(v, d=0):
+    try:
+        return int(v)
+    except Exception:
+        return d
+
+
+def uget(k, d=None):
+    v = User.getData(k, user=UID)
+    if v is None:
+        return d
+    return v
+
+
+def coins_of(uid):
+    return ival(User.getData("coins", user=uid), 0)
+
+
+def cry_of(uid):
+    return ival(User.getData("crystals", user=uid), 0)
+
+
+def xp_of(uid):
+    return ival(User.getData("xp", user=uid), 0)
+
+
+def take_coins(uid, n):
+    have = coins_of(uid)
+    if have < n:
+        mini_fail("Not enough coins. You need " + str(n) + " but have " + str(have) + ".", "no_funds")
+    User.saveData("coins", have - n, user=uid)
+
+
+def mini_cfg():
+    cfg = Bot.getData("mini_cfg")
+    out = {}
+    for k in CFG_DEFAULT:
+        out[k] = CFG_DEFAULT[k]
+    if cfg:
+        for k in CFG_DEFAULT:
+            if k in cfg:
+                out[k] = bool(cfg[k])
+    return out
+
+
+def need_on(key):
+    if not CFG[key]:
+        mini_fail("This section is closed by the owner right now.", "closed")
+
+
+def stat_add(k, n=1):
+    s = uget("mini_stat", {})
+    s[k] = ival(s.get(k), 0) + n
+    User.saveData("mini_stat", s, user=UID)
+
+
+def img_of(c):
+    # a public https image, or a Telegram file id (the backend proxies those)
+    img = ""
+    try:
+        img = str(c.get("img") or "")
+    except Exception:
+        img = ""
+    if img == "" or img == "None":
+        return ""
+    try:
+        d = str(c.get("imgdirect") or "")
+        if d.startswith("http"):
+            return d
+    except Exception:
+        pass
+    if img.startswith("http"):
+        try:
+            if looks_direct(img.lower()):
+                return img
+        except Exception:
+            pass
+        return ""
+    return img
+
+
+def price_of(c):
+    cid = char_cid(c)
+    p = PRICES.get(cid)
+    if p is not None:
+        v = ival(p, 0)
+        if v > 0:
+            return v
+    return int(MODE_COST[int(c["r"])]) * 2
+
+
+def card_json(c, col):
+    r = int(c["r"])
+    return {
+        "id": char_cid(c),
+        "n": str(c["n"]),
+        "s": str(c["s"]),
+        "u": str(c.get("u") or ""),
+        "g": str(c.get("g") or ""),
+        "r": r,
+        "rt": rtag(c, r),
+        "q": str(c.get("q") or ""),
+        "im": img_of(c),
+        "own": own_of(col, c),
+        "price": price_of(c),
+    }
+
+
+def by_id_map(chars):
+    m = {}
+    for c in chars:
+        m[char_cid(c)] = c
+    return m
+
+
+def level_of_xp(xp):
+    return int(int(xp) / LEVEL_XP) + 1
+
+
+CFG = mini_cfg()
+PRICES = Bot.getData("mini_prices")
+if not PRICES:
+    PRICES = {}
+CHARS = load_chars()
+BYID = by_id_map(CHARS)
+
+
+def user_block():
+    col = col_map(UID)
+    uniq = 0
+    copies = 0
+    for k in col:
+        if k in BYID:
+            uniq = uniq + 1
+            copies = copies + ival(col[k], 0)
+    xp = xp_of(UID)
+    total = len(CHARS)
+    pct = 0
+    if total > 0:
+        pct = int(uniq * 100 / total)
+    return {
+        "id": UID,
+        "coins": coins_of(UID),
+        "crystals": cry_of(UID),
+        "xp": xp,
+        "level": level_of_xp(xp),
+        "xp_in_level": xp % LEVEL_XP,
+        "xp_per_level": LEVEL_XP,
+        "unique": uniq,
+        "copies": copies,
+        "catalogue": total,
+        "completion": pct,
+        "admin": bool(is_bot_admin(UID)),
+        "art": bool(is_art_helper(UID)),
+    }
+
+
+def rarity_table():
+    out = []
+    for r in TIERS:
+        out.append({"r": r, "t": RARITY[r]["t"], "e": RARITY[r]["s"]})
+    return out
+
+
+# ---------------------------------------------------------------- list / filter / sort
+def match_text(c, q):
+    if q == "":
+        return True
+    blob = (str(c["n"]) + " " + str(c["s"]) + " " + char_cid(c) + " " + rtag(c)).lower()
+    for w in q.split(" "):
+        if w != "" and w not in blob:
+            return False
+    return True
+
+
+def list_cards(scope, q, rar, uni, gen, sort, page, per, col):
+    q = str(q or "").strip().lower()
+    rar = ival(rar, 0)
+    uni = str(uni or "").lower()
+    gen = str(gen or "").lower()
+    per = ival(per, 24)
+    if per < 1:
+        per = 24
+    if per > PAGE_MAX:
+        per = PAGE_MAX
+    page = ival(page, 0)
+    if page < 0:
+        page = 0
+
+    rows = []
+    i = 0
+    for c in CHARS:
+        i = i + 1
+        r = int(c["r"])
+        if rar > 0 and r != rar:
+            continue
+        if uni != "" and str(c.get("u") or "").lower() != uni:
+            continue
+        if gen != "" and str(c.get("g") or "").lower() != gen:
+            continue
+        n_own = own_of(col, c)
+        if scope == "owned" and n_own <= 0:
+            continue
+        if not match_text(c, q):
+            continue
+        if sort == "rarity_desc":
+            key = (-r, str(c["n"]).lower(), i)
+        elif sort == "rarity_asc":
+            key = (r, str(c["n"]).lower(), i)
+        elif sort == "name":
+            key = (str(c["n"]).lower(), r, i)
+        elif sort == "series":
+            key = (str(c["s"]).lower(), str(c["n"]).lower(), i)
+        elif sort == "price_asc":
+            key = (price_of(c), str(c["n"]).lower(), i)
+        elif sort == "price_desc":
+            key = (-price_of(c), str(c["n"]).lower(), i)
+        elif sort == "count":
+            key = (-n_own, -r, i)
+        elif sort == "old":
+            key = (i, 0, 0)
+        else:
+            key = (-i, 0, 0)
+        rows.append((key, c))
+
+    # sort by key without lambda: sort (key, position) pairs, then map back
+    idx_keys = []
+    for idx in range(len(rows)):
+        idx_keys.append((rows[idx][0], idx))
+    idx_keys = sorted(idx_keys)
+
+    total = len(idx_keys)
+    pages = int((total + per - 1) / per)
+    if pages < 1:
+        pages = 1
+    if page > pages - 1:
+        page = pages - 1
+    start = page * per
+    items = []
+    for j in range(start, min(total, start + per)):
+        c = rows[idx_keys[j][1]][1]
+        items.append(card_json(c, col))
+    return {"items": items, "total": total, "page": page, "pages": pages, "per": per}
+
+
+# ---------------------------------------------------------------- market storage
+def mk_load():
+    m = Bot.getData("mini_market")
+    if not m:
+        m = {}
+    return m
+
+
+def mk_save(m):
+    Bot.saveData("mini_market", m)
+
+
+def mk_next_id():
+    n = ival(Bot.getData("mini_seq"), 0) + 1
+    Bot.saveData("mini_seq", n)
+    return "L" + str(n)
+
+
+def mk_json(lid, L, col):
+    c = BYID.get(str(L["cid"]))
+    if c is None:
+        return None
+    d = card_json(c, col)
+    d["lid"] = lid
+    d["price"] = ival(L["price"], 0)
+    d["seller"] = ival(L["seller"], 0)
+    d["sname"] = str(L.get("sname") or ("Tomo " + str(L["seller"])[-4:]))
+    d["ts"] = ival(L.get("ts"), 0)
+    d["mine"] = ival(L["seller"], 0) == UID
+    d["base"] = int(MODE_COST[int(c["r"])]) * 2
+    return d
+
+
+def notify(uid, text):
+    try:
+        safe_send(uid, text)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- actions
+def act_bootstrap():
+    users = Bot.getData("users")
+    if users is None:
+        users = []
+    if UID not in users:
+        users.append(UID)
+        Bot.saveData("users", users)
+    if User.getData("coins", user=UID) is None:
+        User.saveData("coins", 0, user=UID)
+    nm = str(BODY.get("name") or "").strip()
+    if nm != "" and not User.getData("pname", user=UID):
+        User.saveData("pname", nm[:40], user=UID)
+
+    col = col_map(UID)
+    recent = []
+    keys = []
+    for k in col:
+        keys.append(k)
+    keys.reverse()
+    for k in keys:
+        if len(recent) >= 8:
+            break
+        if k in BYID:
+            recent.append(card_json(BYID[k], col))
+    hist = uget("mini_hist", [])
+    return {
+        "ok": True,
+        "user": user_block(),
+        "cfg": CFG,
+        "rarities": rarity_table(),
+        "recent": recent,
+        "summon_cost": SUMMON_COST,
+        "fee_pct": MINI_FEE_PCT,
+        "mines": {"size": MINES_SIZE, "bombs": MINES_BOMBS, "reward": MINES_REWARD, "daily": MINES_DAILY_REWARDS},
+        "last_pulls": hist[:5],
+        "stat": uget("mini_stat", {}),
+    }
+
+
+def act_cards(scope):
+    if scope == "shop":
+        need_on("shop")
+    col = col_map(UID)
+    res = list_cards(
+        "owned" if scope == "owned" else "all",
+        BODY.get("q"), BODY.get("rar"), BODY.get("uni"), BODY.get("gen"),
+        str(BODY.get("sort") or ""), BODY.get("page"), BODY.get("per"), col,
+    )
+    res["ok"] = True
+    res["coins"] = coins_of(UID)
+    return res
+
+
+def act_card():
+    c = BYID.get(str(BODY.get("id") or ""))
+    if c is None:
+        mini_fail("Card not found.", "not_found")
+    col = col_map(UID)
+    d = card_json(c, col)
+    try:
+        d["caught"] = ival(catch_count(char_cid(c)), 0)
+    except Exception:
+        d["caught"] = 0
+    d["by"] = str(c.get("at") or "")
+    return {"ok": True, "card": d}
+
+
+def act_buy():
+    need_on("shop")
+    c = BYID.get(str(BODY.get("id") or ""))
+    if c is None:
+        mini_fail("Card not found.", "not_found")
+    price = price_of(c)
+    take_coins(UID, price)
+    give_card(UID, c, 1)
+    add_xp_to(UID, 5)
+    stat_add("buys")
+    col = col_map(UID)
+    return {"ok": True, "card": card_json(c, col), "paid": price, "user": user_block()}
+
+
+def act_summon():
+    need_on("summon")
+    if len(CHARS) == 0:
+        mini_fail("No characters exist yet.", "empty")
+    times = ival(BODY.get("times"), 1)
+    if times != 10:
+        times = 1
+    cost = SUMMON_COST * times
+    take_coins(UID, cost)
+    col = col_map(UID)
+    pulls = []
+    hist = uget("mini_hist", [])
+    now = int(time.time())
+    xp_gain = 0
+    for i in range(times):
+        r = roll_rarity()
+        pool = pool_by_rarity(CHARS, r)
+        if len(pool) == 0:
+            pool = CHARS
+        c = rand_char(pool)
+        cid = char_cid(c)
+        before = own_of(col, c)
+        if cid in col:
+            col[cid] = ival(col[cid], 0) + 1
+        else:
+            col[cid] = ival(before, 0) + 1
+        rr = int(c["r"])
+        xp_gain = xp_gain + 10 + (rr * 5)
+        d = card_json(c, col)
+        d["new"] = before == 0
+        pulls.append(d)
+        hist.insert(0, {"id": cid, "n": str(c["n"]), "r": rr, "t": now, "new": before == 0, "im": img_of(c)})
+    User.saveData("collection", col, user=UID)
+    add_xp_to(UID, xp_gain)
+    if len(hist) > HIST_MAX:
+        hist = hist[:HIST_MAX]
+    User.saveData("mini_hist", hist, user=UID)
+    stat_add("summons", times)
+    return {"ok": True, "pulls": pulls, "paid": cost, "user": user_block(), "history": hist[:12]}
+
+
+def act_history():
+    return {"ok": True, "history": uget("mini_hist", []), "user": user_block()}
+
+
+# ---- marketplace
+def act_market_list():
+    need_on("market")
+    m = mk_load()
+    col = col_map(UID)
+    q = str(BODY.get("q") or "").strip().lower()
+    rar = ival(BODY.get("rar"), 0)
+    mine = bool(BODY.get("mine"))
+    sort = str(BODY.get("sort") or "new")
+    rows = []
+    for lid in m:
+        L = m[lid]
+        c = BYID.get(str(L["cid"]))
+        if c is None:
+            continue
+        if mine and ival(L["seller"], 0) != UID:
+            continue
+        if rar > 0 and int(c["r"]) != rar:
+            continue
+        if q != "" and not match_text(c, q) and q not in str(L.get("sname") or "").lower():
+            continue
+        p = ival(L["price"], 0)
+        ts = ival(L.get("ts"), 0)
+        if sort == "price_asc":
+            key = (p, -ts)
+        elif sort == "price_desc":
+            key = (-p, -ts)
+        elif sort == "rarity":
+            key = (-int(c["r"]), p)
+        else:
+            key = (-ts, p)
+        rows.append((key, lid))
+    rows = sorted(rows)
+    per = 20
+    page = ival(BODY.get("page"), 0)
+    total = len(rows)
+    pages = int((total + per - 1) / per)
+    if pages < 1:
+        pages = 1
+    if page < 0:
+        page = 0
+    if page > pages - 1:
+        page = pages - 1
+    items = []
+    for j in range(page * per, min(total, page * per + per)):
+        lid = rows[j][1]
+        d = mk_json(lid, m[lid], col)
+        if d is not None:
+            items.append(d)
+    return {"ok": True, "items": items, "total": total, "page": page, "pages": pages, "coins": coins_of(UID), "fee_pct": MINI_FEE_PCT}
+
+
+def act_market_create():
+    need_on("market")
+    c = BYID.get(str(BODY.get("id") or ""))
+    if c is None:
+        mini_fail("Card not found.", "not_found")
+    price = ival(BODY.get("price"), 0)
+    if price < MINI_MARKET_MIN or price > MINI_MARKET_MAX:
+        mini_fail("Price must be between " + str(MINI_MARKET_MIN) + " and " + str(MINI_MARKET_MAX) + " coins.", "bad_price")
+    col = col_map(UID)
+    if own_of(col, c) < 1:
+        mini_fail("You do not own this card.", "not_owned")
+    m = mk_load()
+    mine_n = 0
+    for lid in m:
+        if ival(m[lid]["seller"], 0) == UID:
+            mine_n = mine_n + 1
+    if mine_n >= MINI_MARKET_LIMIT:
+        mini_fail("You can have at most " + str(MINI_MARKET_LIMIT) + " active listings.", "limit")
+    take_card(UID, c, 1)
+    lid = mk_next_id()
+    sname = user_name(UID)
+    m = mk_load()
+    m[lid] = {"cid": char_cid(c), "seller": UID, "sname": sname, "price": price, "ts": int(time.time())}
+    mk_save(m)
+    return {"ok": True, "lid": lid, "user": user_block()}
+
+
+def act_market_cancel():
+    lid = str(BODY.get("lid") or "")
+    m = mk_load()
+    L = m.get(lid)
+    if L is None:
+        mini_fail("Listing no longer exists.", "not_found")
+    if ival(L["seller"], 0) != UID:
+        mini_fail("This is not your listing.", "forbidden")
+    del m[lid]
+    mk_save(m)
+    c = BYID.get(str(L["cid"]))
+    if c is not None:
+        give_card(UID, c, 1)
+    return {"ok": True, "user": user_block()}
+
+
+def act_market_buy():
+    need_on("market")
+    lid = str(BODY.get("lid") or "")
+    m = mk_load()
+    L = m.get(lid)
+    if L is None:
+        mini_fail("Too late - this listing was sold or removed.", "gone")
+    sid = ival(L["seller"], 0)
+    if sid == UID:
+        mini_fail("You cannot buy your own listing.", "own")
+    c = BYID.get(str(L["cid"]))
+    if c is None:
+        mini_fail("This card no longer exists.", "gone")
+    price = ival(L["price"], 0)
+    take_coins(UID, price)
+    # remove the listing FIRST so it cannot be bought twice
+    del m[lid]
+    mk_save(m)
+    fee = int(price * MINI_FEE_PCT / 100)
+    payout = price - fee
+    add_coins_to(sid, payout)
+    give_card(UID, c, 1)
+    add_xp_to(UID, 8)
+    add_xp_to(sid, 8)
+    stat_add("market_bought")
+    s = User.getData("mini_stat", user=sid)
+    if not s:
+        s = {}
+    s["market_sold"] = ival(s.get("market_sold"), 0) + 1
+    User.saveData("mini_stat", s, user=sid)
+    notify(sid, "🏪 Your Mini App listing sold! " + str(c["n"]) + " for " + str(price) + " coins (+" + str(payout) + " after the " + str(MINI_FEE_PCT) + "% fee).")
+    col = col_map(UID)
+    return {"ok": True, "card": card_json(c, col), "paid": price, "user": user_block()}
+
+
+# ---- mines (free puzzle: no bets, no cash-out)
+def mines_neighbors(i):
+    x = i % 5
+    y = int(i / 5)
+    out = []
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            nx = x + dx
+            ny = y + dy
+            if nx >= 0 and nx < 5 and ny >= 0 and ny < 5:
+                out.append(ny * 5 + nx)
+    return out
+
+
+def mines_public(st, reveal_all=False):
+    counts = {}
+    bombs = st.get("b") or []
+    for i in st.get("rv") or []:
+        n = 0
+        for j in mines_neighbors(i):
+            if j in bombs:
+                n = n + 1
+        counts[str(i)] = n
+    out = {
+        "status": st.get("st", "idle"),
+        "revealed": counts,
+        "safe_total": MINES_SIZE - MINES_BOMBS,
+        "reward": ival(st.get("rw"), 0),
+    }
+    if reveal_all or st.get("st") != "play":
+        out["bombs"] = bombs
+    return out
+
+
+def mines_today_count():
+    rec = uget("mini_mines_day", {})
+    if str(rec.get("d")) != today():
+        return 0
+    return ival(rec.get("n"), 0)
+
+
+def act_mines_state():
+    need_on("games")
+    st = uget("mini_mines", None)
+    if not st:
+        st = {"st": "idle"}
+    res = {"ok": True, "game": mines_public(st), "rewards_left": MINES_DAILY_REWARDS - mines_today_count(), "user": user_block()}
+    return res
+
+
+def act_mines_start():
+    need_on("games")
+    st = {"st": "play", "b": [], "rv": [], "rw": 0, "ts": int(time.time())}
+    User.saveData("mini_mines", st, user=UID)
+    stat_add("mines_played")
+    return {"ok": True, "game": mines_public(st), "rewards_left": MINES_DAILY_REWARDS - mines_today_count()}
+
+
+def act_mines_reveal():
+    need_on("games")
+    st = uget("mini_mines", None)
+    if not st or st.get("st") != "play":
+        mini_fail("Start a new game first.", "no_game")
+    i = ival(BODY.get("i"), -1)
+    if i < 0 or i >= MINES_SIZE:
+        mini_fail("Invalid tile.", "bad_request")
+    rv = st.get("rv") or []
+    if i in rv:
+        return {"ok": True, "game": mines_public(st), "rewards_left": MINES_DAILY_REWARDS - mines_today_count(), "user": user_block()}
+    bombs = st.get("b") or []
+    if len(bombs) == 0:
+        # bombs are placed on the FIRST tap, so the first tile is always safe
+        free = []
+        for k in range(MINES_SIZE):
+            if k != i:
+                free.append(k)
+        for n in range(MINES_BOMBS):
+            pick = libs.Random.randomInt(0, len(free) - 1)
+            bombs.append(free[pick])
+            del free[pick]
+        st["b"] = bombs
+    if i in bombs:
+        st["st"] = "lost"
+        st["rv"] = rv
+        User.saveData("mini_mines", st, user=UID)
+        return {"ok": True, "game": mines_public(st), "rewards_left": MINES_DAILY_REWARDS - mines_today_count(), "user": user_block()}
+    rv.append(i)
+    st["rv"] = rv
+    if len(rv) >= MINES_SIZE - MINES_BOMBS:
+        st["st"] = "won"
+        stat_add("mines_wins")
+        if mines_today_count() < MINES_DAILY_REWARDS:
+            add_coins_to(UID, MINES_REWARD)
+            add_xp_to(UID, 15)
+            st["rw"] = MINES_REWARD
+            User.saveData("mini_mines_day", {"d": today(), "n": mines_today_count() + 1}, user=UID)
+    User.saveData("mini_mines", st, user=UID)
+    return {"ok": True, "game": mines_public(st), "rewards_left": MINES_DAILY_REWARDS - mines_today_count(), "user": user_block()}
+
+
+# ---- profile / achievements
+def act_profile():
+    s = uget("mini_stat", {})
+    col = col_map(UID)
+    best = 0
+    for k in col:
+        c = BYID.get(k)
+        if c is not None and int(c["r"]) > best:
+            best = int(c["r"])
+    ub = user_block()
+    ach = []
+
+    def add_ach(key, title, desc, ok, cur, goal):
+        ach.append({"key": key, "title": title, "desc": desc, "done": bool(ok), "cur": min(cur, goal), "goal": goal})
+
+    add_ach("first", "First Friend", "Collect your first character", ub["unique"] >= 1, ub["unique"], 1)
+    add_ach("ten", "Growing Circle", "Own 10 different characters", ub["unique"] >= 10, ub["unique"], 10)
+    add_ach("fifty", "Tomodachi Master", "Own 50 different characters", ub["unique"] >= 50, ub["unique"], 50)
+    add_ach("rare", "Rare Find", "Own a Rare (tier 5+) character", best >= 5, best, 5)
+    add_ach("mythic", "Legend Seeker", "Own a Galaxies (tier 9+) character", best >= 9, best, 9)
+    add_ach("summon10", "Summoner", "Summon 10 times in the Mini App", ival(s.get("summons"), 0) >= 10, ival(s.get("summons"), 0), 10)
+    add_ach("shopper", "Window Shopper", "Buy a character from the Shop", ival(s.get("buys"), 0) >= 1, ival(s.get("buys"), 0), 1)
+    add_ach("trader", "Market Mover", "Sell a character on the Marketplace", ival(s.get("market_sold"), 0) >= 1, ival(s.get("market_sold"), 0), 1)
+    add_ach("mines5", "Sharp Mind", "Win 5 Mines puzzles", ival(s.get("mines_wins"), 0) >= 5, ival(s.get("mines_wins"), 0), 5)
+    add_ach("lvl5", "Level 5", "Reach level 5", ub["level"] >= 5, ub["level"], 5)
+
+    rcount = {}
+    for k in col:
+        c = BYID.get(k)
+        if c is not None:
+            rr = int(c["r"])
+            rcount[str(rr)] = ival(rcount.get(str(rr)), 0) + 1
+    return {"ok": True, "user": ub, "stat": s, "achievements": ach, "best_rarity": best, "by_rarity": rcount}
+
+
+# ---- admin (reuses the bot's own admin / art-team permissions)
+def need_admin():
+    if not is_bot_admin(UID):
+        mini_fail("Admins only.", "forbidden")
+
+
+def need_art():
+    if not is_art_helper(UID):
+        mini_fail("Art team or admins only.", "forbidden")
+
+
+def act_admin_overview():
+    need_art()
+    users = Bot.getData("users")
+    if users is None:
+        users = []
+    m = mk_load()
+    per_r = {}
+    for c in CHARS:
+        k = str(int(c["r"]))
+        per_r[k] = ival(per_r.get(k), 0) + 1
+    return {
+        "ok": True,
+        "users": len(users),
+        "cards": len(CHARS),
+        "listings": len(m),
+        "per_rarity": per_r,
+        "cfg": CFG,
+        "is_admin": bool(is_bot_admin(UID)),
+        "custom_prices": len(PRICES),
+    }
+
+
+def act_admin_cfg():
+    need_admin()
+    key = str(BODY.get("key") or "")
+    if key not in CFG_DEFAULT:
+        mini_fail("Unknown switch.", "bad_request")
+    cfg = mini_cfg()
+    cfg[key] = bool(BODY.get("value"))
+    Bot.saveData("mini_cfg", cfg)
+    return {"ok": True, "cfg": cfg}
+
+
+def act_admin_price():
+    need_admin()
+    cid = str(BODY.get("id") or "")
+    c = BYID.get(cid)
+    if c is None:
+        mini_fail("Card not found.", "not_found")
+    p = ival(BODY.get("price"), 0)
+    prices = Bot.getData("mini_prices")
+    if not prices:
+        prices = {}
+    if p <= 0:
+        if cid in prices:
+            del prices[cid]
+    else:
+        if p > MINI_MARKET_MAX:
+            mini_fail("Price too high.", "bad_price")
+        prices[cid] = p
+    Bot.saveData("mini_prices", prices)
+    return {"ok": True, "id": cid, "price": ival(prices.get(cid), int(MODE_COST[int(c["r"])]) * 2)}
+
+
+def act_admin_img():
+    need_art()
+    cid = str(BODY.get("id") or "")
+    url = str(BODY.get("url") or "").strip()
+    if not url.startswith("https://"):
+        mini_fail("Image link must be a public https:// URL.", "bad_request")
+    chars = load_chars()
+    hit = None
+    for c in chars:
+        if char_cid(c) == cid:
+            hit = c
+    if hit is None:
+        mini_fail("Card not found.", "not_found")
+    hit["img"] = url
+    hit["imgkind"] = "url"
+    if "imgdirect" in hit:
+        del hit["imgdirect"]
+    Bot.saveData("chars", chars)
+    return {"ok": True, "id": cid}
+
+
+def act_admin_add():
+    need_art()
+    raw = str(BODY.get("line") or "").strip()
+    c, err = parse_char_line(raw)
+    if c is None:
+        mini_fail(str(err).replace("<code>", "").replace("</code>", "").replace("<b>", "").replace("</b>", ""), "bad_request")
+    chars = load_chars()
+    for x in chars:
+        if char_cid(x).lower() == char_cid(c).lower():
+            mini_fail("A card with the id " + char_cid(c) + " already exists. Give it an 8th field id.", "exists")
+    c["by"] = int(UID)
+    c["at"] = today()
+    chars.append(c)
+    Bot.saveData("chars", chars)
+    try:
+        db_log(c, "ADDED", UID)
+    except Exception:
+        pass
+    return {"ok": True, "id": char_cid(c), "total": len(chars)}
+
+
+def act_admin_unlist():
+    need_admin()
+    lid = str(BODY.get("lid") or "")
+    m = mk_load()
+    L = m.get(lid)
+    if L is None:
+        mini_fail("Listing not found.", "not_found")
+    del m[lid]
+    mk_save(m)
+    c = BYID.get(str(L["cid"]))
+    if c is not None:
+        give_card(ival(L["seller"], 0), c, 1)
+    notify(ival(L["seller"], 0), "🏪 An admin removed your Mini App listing; the card is back in your harem.")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- dispatch
+RES = None
+if ACT == "bootstrap":
+    RES = act_bootstrap()
+elif ACT == "harem":
+    RES = act_cards("owned")
+elif ACT == "shop":
+    RES = act_cards("shop")
+elif ACT == "card":
+    RES = act_card()
+elif ACT == "buy":
+    RES = act_buy()
+elif ACT == "summon":
+    RES = act_summon()
+elif ACT == "history":
+    RES = act_history()
+elif ACT == "market":
+    RES = act_market_list()
+elif ACT == "market_create":
+    RES = act_market_create()
+elif ACT == "market_cancel":
+    RES = act_market_cancel()
+elif ACT == "market_buy":
+    RES = act_market_buy()
+elif ACT == "mines_state":
+    RES = act_mines_state()
+elif ACT == "mines_start":
+    RES = act_mines_start()
+elif ACT == "mines_reveal":
+    RES = act_mines_reveal()
+elif ACT == "profile":
+    RES = act_profile()
+elif ACT == "admin_overview":
+    RES = act_admin_overview()
+elif ACT == "admin_cfg":
+    RES = act_admin_cfg()
+elif ACT == "admin_price":
+    RES = act_admin_price()
+elif ACT == "admin_img":
+    RES = act_admin_img()
+elif ACT == "admin_add":
+    RES = act_admin_add()
+elif ACT == "admin_unlist":
+    RES = act_admin_unlist()
+else:
+    mini_fail("Unknown action.", "bad_request")
+
+mini_reply(RES)

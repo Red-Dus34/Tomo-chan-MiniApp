@@ -1,0 +1,7 @@
+name = "tomo-chan-miniapp"
+compatibility_date = "2024-11-01"
+pages_build_output_dir = "."
+
+# Secrets are NOT stored here. Add them in the Cloudflare dashboard
+# (Pages -> your project -> Settings -> Variables and Secrets) or locally in .dev.vars:
+#   BOT_TOKEN, TBC_WEBHOOK_URL, MINIAPP_SECRET
