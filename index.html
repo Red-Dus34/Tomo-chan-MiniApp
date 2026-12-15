@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0b24">
+  <title>Tomo-chan</title>
+  <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <div class="bg-orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <header class="topbar">
+    <div class="brand"><img src="/assets/logo.svg" alt="" width="30" height="30"><b>TOMO<span>-CHAN</span></b></div>
+    <div class="wallet" id="wallet" aria-live="polite">
+      <span class="chip coin" title="Coins">🪙 <em id="w-coins">0</em></span>
+      <span class="chip gem" title="Crystals">💎 <em id="w-cry">0</em></span>
+    </div>
+  </header>
+
+  <main id="app">
+    <section class="view" id="v-home"></section>
+    <section class="view" id="v-harem"></section>
+    <section class="view" id="v-shop"></section>
+    <section class="view" id="v-market"></section>
+    <section class="view" id="v-games"></section>
+    <section class="view" id="v-mines"></section>
+    <section class="view" id="v-summon"></section>
+    <section class="view" id="v-profile"></section>
+    <section class="view" id="v-admin"></section>
+    <section class="view" id="v-memory"></section>
+  </main>
+
+  <nav class="tabbar" id="tabbar" aria-label="Main">
+    <button data-tab="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg><span>Home</span></button>
+    <button data-tab="harem"><svg viewBox="0 0 24 24"><path d="M12 21s-8-5.5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 5.500-8 11-8 11z"/></svg><span>Harem</span></button>
+    <button data-tab="shop"><svg viewBox="0 0 24 24"><path d="M4 7h16l-1.500 12a2 2 0 0 1-2 1.700H7.500a2 2 0 0 1-2-1.700zM8 7a4 4 0 0 1 8 0"/></svg><span>Shop</span></button>
+    <button data-tab="market"><svg viewBox="0 0 24 24"><path d="M3 9l2-5h14l2 5M3 9h18M4 9v11h16V9M9 20v-6h6v6"/></svg><span>Market</span></button>
+    <button data-tab="games"><svg viewBox="0 0 24 24"><path d="M7 8h10a5 5 0 0 1 5 5v1a3 3 0 0 1-5.500 1.600L15 14H9l-1.500 1.600A3 3 0 0 1 2 14v-1a5 5 0 0 1 5-5zM8 11v3M6.500 12.500h3M16 12h.01M18 13.500h.01"/></svg><span>Games</span></button>
+    <button data-tab="mines"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="6"/><path d="M12 7V4M16 8l2-2M8 8L6 6M3 13h3M18 13h3"/></svg><span>Mines</span></button>
+    <button data-tab="summon"><svg viewBox="0 0 24 24"><path d="M12 2l2.400 6.600L21 11l-6.600 2.400L12 20l-2.400-6.600L3 11l6.600-2.400z"/></svg><span>Summon</span></button>
+    <button data-tab="profile"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span>Profile</span></button>
+  </nav>
+
+  <div id="sheet" class="sheet" hidden></div>
+  <div id="summon-fx" class="summon-fx" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="gate" class="gate" hidden>
+    <img src="/assets/logo.svg" width="84" height="84" alt="">
+    <h2>Open inside Telegram</h2>
+    <p>Tomo-chan needs Telegram to know who you are. Open <b>@TomoChanWaifuBot</b> and tap <b>🌸 Open Tomo-chan</b>.</p>
+  </div>
+
+  <script src="/script.js" defer></script>
+</body>
+</html>
