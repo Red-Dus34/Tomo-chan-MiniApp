@@ -1,0 +1,14 @@
+{
+  "name": "tomo-chan-miniapp",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Tomo-chan Telegram Mini App (Cloudflare Pages + Pages Functions) wired to the existing Telebot Creator bot",
+  "scripts": {
+    "test": "node --test tests/function.test.mjs tests/deploy-check.test.mjs",
+    "check": "node --test tests/deploy-check.test.mjs",
+    "dev:mock": "node tests/dev-server.mjs",
+    "dev": "wrangler pages dev public --compatibility-date=2024-11-01",
+    "deploy": "wrangler pages deploy public --project-name=tomo-chan-miniapp"
+  }
+}
